@@ -19,6 +19,8 @@ import {
   type MultiStreamLayout,
   type RecorderSnapshot,
   applyEvent,
+  buildAutoFollowCommand,
+  buildGetSnapshotCommand,
   buildLevelMeterCommand,
   buildManualCommand,
   createTargetSync,
@@ -28,11 +30,14 @@ import {
   initialSnapshot,
   isMultiStreamLayout,
   mergeAudioLevels,
+  normalizeAllowlist,
   normalizeNodeState,
   parseEvent,
+  reconcileAutoFollow,
   reconcileManual,
   sameStringList,
   spoolOutOfSync,
+  toggleAutoFollowAllowlist,
   toggleManualTarget,
   tuningArgs
 } from './protocol.ts';
@@ -52,14 +57,28 @@ function isSettingValue(
   return typeof get(key) === typeof value;
 }
 
+const LOCAL_ONLY_SETTINGS = new Set<keyof Settings>([
+  'attachToService',
+  'autoStart',
+  'enrichRecheckDays',
+  'hideWhenIdle',
+  'notifyOnSave'
+]);
+
 let current: RecorderSnapshot = initialSnapshot();
 let child: ChildProcess | null = null;
+let childIsAttach = false;
+let attachedToService = false;
 let enrichChild: ChildProcess | null = null;
 let restartRequested = false;
-// The recorder keeps its bitrate in its own config; the first snapshot of each run is checked against the setting
+// The recorder keeps its bitrate in its own config; the first snapshot of each embedded run is checked against the setting
 let bitrateSynced = false;
 let pendingManualTargets: string[] | null = null;
 let pendingManualLayout: MultiStreamLayout | null = null;
+let pendingAutoFollowEnabled: boolean | null = null;
+let pendingAutoFollowAllowlist: string[] | null = null;
+let confirmedAutoFollowEnabled = false;
+let confirmedAutoFollowAllowlist: string[] = [];
 let wakeRunner: () => void = () => {};
 // Level meter: wanted while the panel is open; `levelMeterOn` is what this run's daemon was told
 const LEVEL_METER_INTERVAL_MS = 80;
@@ -80,10 +99,14 @@ function setLevels(next: AudioLevels | null): void {
   setState('levels', next);
 }
 
+function isCommandReady(): boolean {
+  return child !== null && (!childIsAttach || attachedToService);
+}
+
 /** Tells the daemon to start/stop `audio_levels` when wanted and supported. */
 function syncLevelMeter(): void {
   const on = levelMeterWanted && hasCapability(current, 'level_meter');
-  if (on === levelMeterOn || !child) {
+  if (on === levelMeterOn || !isCommandReady()) {
     return;
   }
   levelMeterOn = on;
@@ -106,6 +129,11 @@ function resetPendingManual(): void {
   pendingManualLayout = null;
 }
 
+function resetPendingAutoFollow(): void {
+  pendingAutoFollowEnabled = null;
+  pendingAutoFollowAllowlist = null;
+}
+
 const targetSync = createTargetSync({
   getDaemonTarget: () =>
     current.daemon === 'running'
@@ -115,7 +143,7 @@ const targetSync = createTargetSync({
         }
       : null,
   getSetting: (key) => get(key),
-  isRunning: () => child !== null,
+  isRunning: () => isCommandReady(),
   onError: (error) => {
     console.warn(`pipewire-recorder: applying target: ${message(error)}`);
   },
@@ -259,10 +287,77 @@ async function applyManualTargets(
   return `Manual sources (${targets.length}): ${targets.join(', ')}`;
 }
 
+async function applyAutoFollow(
+  enabled: boolean,
+  allowlist?: string[]
+): Promise<string> {
+  const normalizedAllowlist =
+    allowlist === undefined ? undefined : normalizeAllowlist(allowlist);
+  const payload = buildAutoFollowCommand(enabled, normalizedAllowlist);
+  const prevPendingEnabled = pendingAutoFollowEnabled;
+  const prevPendingAllowlist = pendingAutoFollowAllowlist;
+  const prevEnabled = current.auto_follow_enabled;
+  const prevAllowlist = current.auto_follow_allowlist;
+
+  const enabledChanged = enabled !== prevEnabled;
+  const allowlistChanged =
+    normalizedAllowlist !== undefined &&
+    !sameStringList(normalizedAllowlist, prevAllowlist);
+  if (enabledChanged) {
+    pendingAutoFollowEnabled = enabled;
+  }
+  if (allowlistChanged) {
+    pendingAutoFollowAllowlist = normalizedAllowlist;
+  }
+  publish({
+    ...current,
+    ...(normalizedAllowlist === undefined
+      ? {}
+      : { auto_follow_allowlist: normalizedAllowlist }),
+    auto_follow_enabled: enabled
+  });
+  try {
+    await sendCommand(payload);
+  } catch (error) {
+    const revertEnabled =
+      enabledChanged && pendingAutoFollowEnabled === enabled;
+    const revertAllowlist =
+      allowlistChanged && pendingAutoFollowAllowlist === normalizedAllowlist;
+    if (revertEnabled) {
+      pendingAutoFollowEnabled = prevPendingEnabled;
+    }
+    if (revertAllowlist) {
+      pendingAutoFollowAllowlist = prevPendingAllowlist;
+    }
+    if (revertEnabled || revertAllowlist) {
+      publish({
+        ...current,
+        ...(revertAllowlist
+          ? { auto_follow_allowlist: prevPendingAllowlist ?? prevAllowlist }
+          : {}),
+        ...(revertEnabled
+          ? { auto_follow_enabled: prevPendingEnabled ?? prevEnabled }
+          : {})
+      });
+    }
+    throw error;
+  }
+  if (normalizedAllowlist !== undefined && !enabledChanged) {
+    return normalizedAllowlist.length === 0
+      ? 'Auto-follow allowlist cleared (following any player)'
+      : `Auto-follow allowlist (${normalizedAllowlist.length}): ${normalizedAllowlist.join(', ')}`;
+  }
+  return enabled ? 'Auto-follow enabled' : 'Auto-follow disabled';
+}
+
 const methods: Record<string, (args: Args) => Promise<string | null>> = {
   cancelManualRecording: async () => {
     await sendCommand({ cmd: 'cancel_manual_recording' });
     return 'Manual recording discarded';
+  },
+  clearAutoFollowAllowlist: async () => {
+    const enabled = pendingAutoFollowEnabled ?? current.auto_follow_enabled;
+    return applyAutoFollow(enabled, []);
   },
   enrichLibrary: async ({ mode }) => {
     if (enrichChild) {
@@ -290,7 +385,11 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     if (!dir) {
       return null;
     }
-    set('outputDir', dir);
+    if (attachedToService) {
+      await sendCommand({ cmd: 'set_output_dir', output_dir: dir.trim() });
+    } else {
+      set('outputDir', dir);
+    }
     return `Output folder: ${dir}`;
   },
   refreshStreams: async () => {
@@ -298,8 +397,19 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     return null;
   },
   restart: async () => {
+    const wasAttached = attachedToService;
     triggerRestart();
-    return 'Restarting recorder…';
+    return wasAttached
+      ? 'Reconnecting to recorder service…'
+      : 'Restarting recorder…';
+  },
+  setAutoFollow: async ({ allowlist, enabled }) => {
+    const on = enabled === true;
+    const nextAllowlist =
+      allowlist === undefined
+        ? undefined
+        : normalizeAllowlist(parseStringList(allowlist));
+    return applyAutoFollow(on, nextAllowlist);
   },
   setBitExactStrict: async ({ enabled }) => {
     const on = enabled === true;
@@ -329,13 +439,17 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
       isMultiStreamLayout(layout) ? layout : undefined
     );
   },
-  /** Changes a manifest setting from the panel; `onChange` pushes it to the running recorder. */
+  /** Changes a manifest setting from the panel; `onChange` pushes it to an embedded recorder, or IPC directly when attached. */
   setSetting: async ({ key, value }) => {
     if (!isSettingKey(key)) {
       throw new Error(`unknown setting ${String(key)}`);
     }
     if (!isSettingValue(key, value)) {
       throw new Error(`setting ${key} expects a ${typeof get(key)}`);
+    }
+    if (attachedToService && !LOCAL_ONLY_SETTINGS.has(key)) {
+      await applyAttachedSetting(key, value);
+      return null;
     }
     if (get(key) === value) {
       return null;
@@ -357,7 +471,15 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     if (!target && allowEmpty !== true) {
       throw new Error('PipeWire target must not be empty');
     }
-    targetSync.setTarget(player, target);
+    if (attachedToService) {
+      await sendCommand({
+        cmd: 'set_target',
+        mpris_player: player,
+        pipewire_target: target
+      });
+    } else {
+      targetSync.setTarget(player, target);
+    }
     if (silent === true) {
       return null;
     }
@@ -370,7 +492,11 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
   },
   setVirtualSink: async ({ enabled }) => {
     const on = enabled === true;
-    set('virtualSink', on);
+    if (attachedToService) {
+      await sendCommand({ cmd: 'set_virtual_sink', enabled: on });
+    } else {
+      set('virtualSink', on);
+    }
     return on
       ? 'Virtual capture sink enabled'
       : 'Virtual capture sink disabled';
@@ -410,6 +536,17 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
     const next = !current.recording_enabled;
     await sendCommand({ cmd: 'set_enabled', enabled: next });
     return next ? 'Recording resumed' : 'Recording paused';
+  },
+  toggleAutoFollowPlayer: async ({ player }) => {
+    const trimmed = typeof player === 'string' ? player.trim() : '';
+    if (!trimmed) {
+      throw new Error('Player name must not be empty');
+    }
+    const baseList =
+      pendingAutoFollowAllowlist ?? current.auto_follow_allowlist;
+    const nextAllowlist = toggleAutoFollowAllowlist(baseList, trimmed);
+    const enabled = pendingAutoFollowEnabled ?? current.auto_follow_enabled;
+    return applyAutoFollow(enabled, nextAllowlist);
   },
   toggleManualRecording: async (args) => {
     const wasManual = current.manual_recording;
@@ -451,6 +588,7 @@ export default async function main(cx: Context): Promise<void> {
   setState('enriching', false);
   setState('levels', null);
   setState('splitting', null);
+  setState('serviceMode', null);
   // A reloaded service must not miss a panel that is already open
   levelMeterWanted = isPanelOpen('main');
 
@@ -555,7 +693,7 @@ function buildArgs(): string[] {
 }
 
 async function sendCommand(payload: Record<string, Value>): Promise<void> {
-  if (!child) {
+  if (!isCommandReady() || !child) {
     throw new Error('pipewire-recorder is not running');
   }
   await child.write(`${JSON.stringify(payload)}\n`);
@@ -565,9 +703,18 @@ function triggerRestart(): void {
   restartRequested = true;
   if (child) {
     const running = child;
-    void running
-      .write('{"cmd":"shutdown"}\n')
-      .catch(() => running.kill('SIGTERM'));
+    if (childIsAttach) {
+      // Never send `shutdown` to an external daemon; killing `ctl attach` closes the socket cleanly.
+      try {
+        running.kill('SIGTERM');
+      } catch {
+        // Already exited
+      }
+    } else {
+      void running
+        .write('{"cmd":"shutdown"}\n')
+        .catch(() => running.kill('SIGTERM'));
+    }
   } else {
     wakeRunner();
   }
@@ -590,7 +737,7 @@ function coalesce(label: string, run: () => Promise<void>): () => void {
     scheduled = true;
     queueMicrotask(() => {
       scheduled = false;
-      if (!child) {
+      if (!isCommandReady()) {
         return;
       }
       void run().catch((error: unknown) => {
@@ -602,8 +749,9 @@ function coalesce(label: string, run: () => Promise<void>): () => void {
 
 const scheduleOutputFormatSync = coalesce('output format', sendOutputFormat);
 
-const preRollMs = (): number =>
-  Math.max(0, Math.min(5000, Math.round(get('preRollMs'))));
+const clampPreRollMs = (value: number): number =>
+  Math.max(0, Math.min(5000, Math.round(value)));
+const preRollMs = (): number => clampPreRollMs(get('preRollMs'));
 const spoolThresholdMib = (): number =>
   Math.max(0, Math.round(get('spoolThresholdMib')));
 
@@ -634,8 +782,133 @@ const scheduleEnrichmentProvidersSync = coalesce(
   }
 );
 
+/** Sends a single setting change to an attached daemon, filling sibling fields from `current` instead of local plugin settings. */
+async function applyAttachedSetting(
+  key: keyof Settings,
+  value: Value
+): Promise<void> {
+  switch (key) {
+    case 'enrichment': {
+      await sendCommand({ cmd: 'set_enrichment', enabled: value === true });
+      break;
+    }
+    case 'enrichMusicbrainz':
+    case 'enrichLyrics':
+    case 'enrichFallback': {
+      await sendCommand({
+        cmd: 'set_enrichment_providers',
+        deezer_itunes:
+          key === 'enrichFallback' ? value === true : current.deezer_itunes,
+        lrclib: key === 'enrichLyrics' ? value === true : current.lrclib,
+        musicbrainz:
+          key === 'enrichMusicbrainz' ? value === true : current.musicbrainz
+      });
+      break;
+    }
+    case 'outputFormat':
+    case 'bitrateKbps': {
+      await sendCommand({
+        bitrate_kbps:
+          key === 'bitrateKbps'
+            ? Math.round(Number(value))
+            : current.bitrate_kbps,
+        cmd: 'set_output_format',
+        format: key === 'outputFormat' ? String(value) : current.output_format
+      });
+      break;
+    }
+    case 'virtualSink': {
+      await sendCommand({
+        cmd: 'set_virtual_sink',
+        enabled: value === true
+      });
+      break;
+    }
+    case 'enforceUnityVolume': {
+      await sendCommand({
+        cmd: 'set_enforce_unity_volume',
+        enabled: value === true
+      });
+      break;
+    }
+    case 'mprisPlayer':
+    case 'pipewireTarget': {
+      await sendCommand({
+        cmd: 'set_target',
+        mpris_player:
+          key === 'mprisPlayer' ? String(value).trim() : current.mpris_player,
+        pipewire_target:
+          key === 'pipewireTarget'
+            ? String(value).trim()
+            : current.pipewire_target
+      });
+      break;
+    }
+    case 'outputDir': {
+      const dir = String(value).trim();
+      if (dir) {
+        await sendCommand({ cmd: 'set_output_dir', output_dir: dir });
+      }
+      break;
+    }
+    case 'trackEndGraceMs': {
+      await sendCommand({
+        cmd: 'set_track_end_grace',
+        track_end_grace_ms: Math.max(0, Math.round(Number(value)))
+      });
+      break;
+    }
+    case 'preRollMs': {
+      if (typeof current.pre_roll_ms === 'number') {
+        await sendCommand({
+          cmd: 'set_pre_roll',
+          pre_roll_ms: clampPreRollMs(Number(value))
+        });
+      }
+      break;
+    }
+    case 'spoolDir':
+    case 'spoolThresholdMib': {
+      if (hasCapability(current, 'disk_spool')) {
+        await sendCommand({
+          cmd: 'set_spool',
+          spool_dir:
+            key === 'spoolDir'
+              ? String(value).trim() || null
+              : (current.spool_dir ?? null),
+          threshold_mib:
+            key === 'spoolThresholdMib'
+              ? Math.max(0, Math.round(Number(value)))
+              : (current.spool_threshold_mib ?? spoolThresholdMib())
+        });
+      }
+      break;
+    }
+    case 'language': {
+      await sendCommand({
+        cmd: 'set_language',
+        language: value === 'auto' ? null : String(value)
+      });
+      break;
+    }
+    default: {
+      break;
+    }
+  }
+}
+
 async function applySettingChange(key: string, value: Value): Promise<void> {
   try {
+    if (key === 'attachToService') {
+      triggerRestart();
+      return;
+    }
+    if (attachedToService) {
+      if (isSettingKey(key) && !LOCAL_ONLY_SETTINGS.has(key)) {
+        await applyAttachedSetting(key, value);
+      }
+      return;
+    }
     switch (key) {
       case 'enrichment': {
         await sendCommand({ cmd: 'set_enrichment', enabled: value === true });
@@ -715,36 +988,26 @@ async function applySettingChange(key: string, value: Value): Promise<void> {
   }
 }
 
-async function runSupervisor(cx: Context): Promise<void> {
-  let backoffMs = 2000;
+type ProcessRunResult = {
+  detail: string;
+  receivedSnapshot: boolean;
+};
 
-  while (true) {
-    restartRequested = false;
-    bitrateSynced = false;
-    // The meter is runtime-only: a new daemon starts with it off
-    levelMeterOn = false;
-    setLevels(null);
-    targetSync.resetDaemon();
-    resetPendingManual();
-    const wake = nextWake();
-    publish({
-      ...current,
-      capturing: false,
-      daemon: 'starting',
-      error: null,
-      manual_recording: false,
-      // Feature detection for `set_pre_roll` must wait for this daemon's first snapshot
-      pre_roll_ms: undefined,
-      spool_dir: undefined,
-      spool_threshold_mib: undefined
-    });
+async function runChildProcess(
+  args: string[],
+  isAttach: boolean,
+  onFirstSnapshot: () => void
+): Promise<ProcessRunResult> {
+  let lastStderr: string | null = null;
+  let receivedSnapshot = false;
+  let requestedSnapshot = false;
+  const proc = process.spawn('pipewire-recorder', args);
+  child = proc;
+  childIsAttach = isAttach;
 
-    let lastStderr: string | null = null;
-    try {
-      const proc = process.spawn('pipewire-recorder', buildArgs());
-      child = proc;
-
-      const stderrLoop = (async () => {
+  try {
+    const stderrLoop = (async () => {
+      try {
         for (
           let line = await proc.readErrLine();
           line !== null;
@@ -755,64 +1018,148 @@ async function runSupervisor(cx: Context): Promise<void> {
             lastStderr = clean;
           }
         }
-      })();
-
-      for (
-        let line = await proc.readLine();
-        line !== null;
-        line = await proc.readLine()
-      ) {
-        const event = parseEvent(line);
-        if (!event) {
-          continue;
-        }
-        backoffMs = 2000;
-        handleEvent(event);
+      } catch {
+        // Ignore stderr read failures while tearing down the child process
       }
+    })();
 
-      await stderrLoop;
-      const status = await proc.wait();
-      if (child === proc) {
-        child = null;
-        targetSync.resetDaemon();
-        resetPendingManual();
-        setLevels(null);
-        setPendingSplit(null);
+    for (
+      let line = await proc.readLine();
+      line !== null;
+      line = await proc.readLine()
+    ) {
+      const event = parseEvent(line);
+      if (!event) {
+        continue;
+      }
+      if (!receivedSnapshot) {
+        if (event.type === 'snapshot') {
+          receivedSnapshot = true;
+          onFirstSnapshot();
+        } else if (isAttach && !requestedSnapshot) {
+          requestedSnapshot = true;
+          void proc
+            .write(`${JSON.stringify(buildGetSnapshotCommand())}\n`)
+            .catch(() => {});
+        }
+      }
+      handleEvent(event);
+    }
+
+    await stderrLoop;
+    const status = await proc.wait();
+    const detail =
+      lastStderr ||
+      (isAttach && receivedSnapshot && status.code === 0
+        ? 'Disconnected from background service'
+        : status.code !== null
+          ? `exited with code ${status.code}`
+          : `terminated by signal ${status.signal}`);
+    return { detail, receivedSnapshot };
+  } finally {
+    if (child === proc) {
+      child = null;
+      childIsAttach = false;
+      attachedToService = false;
+      targetSync.resetDaemon();
+      resetPendingManual();
+      resetPendingAutoFollow();
+      setLevels(null);
+      setPendingSplit(null);
+    }
+  }
+}
+
+async function runSupervisor(cx: Context): Promise<void> {
+  let backoffMs = 2000;
+
+  while (true) {
+    restartRequested = false;
+    bitrateSynced = false;
+    attachedToService = false;
+    confirmedAutoFollowEnabled = false;
+    confirmedAutoFollowAllowlist = [];
+    // The meter is runtime-only: a new daemon starts with it off
+    levelMeterOn = false;
+    setLevels(null);
+    setState('serviceMode', null);
+    targetSync.resetDaemon();
+    resetPendingManual();
+    resetPendingAutoFollow();
+    const wake = nextWake();
+    publish({
+      ...current,
+      active_mpris_player: null,
+      auto_follow_allowlist: [],
+      auto_follow_enabled: false,
+      capabilities: [],
+      capturing: false,
+      daemon: 'starting',
+      error: null,
+      manual_recording: false,
+      // Feature detection for `set_pre_roll` must wait for this daemon's first snapshot
+      pre_roll_ms: undefined,
+      spool_dir: undefined,
+      spool_threshold_mib: undefined
+    });
+
+    let detail: string | null = null;
+    try {
+      let attachedSucceeded = false;
+
+      if (get('attachToService')) {
+        try {
+          const { detail: attachDetail, receivedSnapshot } =
+            await runChildProcess(['ctl', 'attach'], true, () => {
+              attachedToService = true;
+              setState('serviceMode', 'attached');
+              backoffMs = 2000;
+            });
+          attachedSucceeded = receivedSnapshot;
+          if (attachedSucceeded) {
+            detail = attachDetail;
+          }
+        } catch {
+          // `ctl attach` unavailable or failed to spawn; fall back to embedded daemon
+          attachedSucceeded = false;
+        }
       }
 
       if (restartRequested) {
         continue;
       }
 
-      const detail =
-        lastStderr ||
-        (status.code !== null
-          ? `exited with code ${status.code}`
-          : `terminated by signal ${status.signal}`);
-      publish({
-        ...current,
-        capturing: false,
-        daemon: 'error',
-        error: detail,
-        manual_recording: false
-      });
-      setState('msg', `✗ ${detail}`);
+      if (!attachedSucceeded) {
+        bitrateSynced = false;
+        levelMeterOn = false;
+        const { detail: embeddedDetail } = await runChildProcess(
+          buildArgs(),
+          false,
+          () => {
+            setState('serviceMode', 'embedded');
+            backoffMs = 2000;
+          }
+        );
+        detail = embeddedDetail;
+      }
+
+      if (restartRequested) {
+        continue;
+      }
     } catch (error) {
-      child = null;
-      targetSync.resetDaemon();
-      resetPendingManual();
-      setLevels(null);
-      setPendingSplit(null);
-      const detail = message(error);
-      publish({
-        ...current,
-        capturing: false,
-        daemon: 'error',
-        error: detail,
-        manual_recording: false
-      });
-      setState('msg', `✗ ${detail}`);
+      detail = message(error);
     }
+
+    setState('serviceMode', null);
+    const errorDetail = detail ?? 'pipewire-recorder exited unexpectedly';
+    publish({
+      ...current,
+      capturing: false,
+      daemon: 'error',
+      error: errorDetail,
+      manual_recording: false
+    });
+    setState('msg', `✗ ${errorDetail}`);
 
     await Promise.race([wake, cx.sleep(backoffMs)]);
     backoffMs = Math.min(backoffMs * 2, 30_000);
@@ -836,6 +1183,9 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
   }
   let next = applyEvent(current, event);
   if (event.type === 'snapshot') {
+    confirmedAutoFollowEnabled = event.auto_follow_enabled;
+    confirmedAutoFollowAllowlist = event.auto_follow_allowlist;
+
     const reconciled = reconcileManual(next, {
       layout: pendingManualLayout,
       targets: pendingManualTargets
@@ -843,6 +1193,24 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
     next = reconciled.snap;
     pendingManualLayout = reconciled.pending.layout;
     pendingManualTargets = reconciled.pending.targets;
+
+    const reconciledAutoFollow = reconcileAutoFollow(next, {
+      allowlist: pendingAutoFollowAllowlist,
+      enabled: pendingAutoFollowEnabled
+    });
+    next = reconciledAutoFollow.snap;
+    pendingAutoFollowAllowlist = reconciledAutoFollow.pending.allowlist;
+    pendingAutoFollowEnabled = reconciledAutoFollow.pending.enabled;
+  } else if (
+    event.type === 'error' &&
+    (pendingAutoFollowEnabled !== null || pendingAutoFollowAllowlist !== null)
+  ) {
+    next = {
+      ...next,
+      auto_follow_allowlist: confirmedAutoFollowAllowlist,
+      auto_follow_enabled: confirmedAutoFollowEnabled
+    };
+    resetPendingAutoFollow();
   }
   publish(next);
 
@@ -855,31 +1223,36 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
       syncLevelMeter();
       if (!bitrateSynced) {
         bitrateSynced = true;
-        if (event.bitrate_kbps !== Math.round(get('bitrateKbps'))) {
-          void sendOutputFormat().catch(() => {});
-        }
-        // Default pre-roll passes no flag, so a value persisted by the daemon would otherwise win over the setting
-        if (
-          typeof event.pre_roll_ms === 'number' &&
-          event.pre_roll_ms !== preRollMs()
-        ) {
-          void sendCommand({
-            cmd: 'set_pre_roll',
-            pre_roll_ms: preRollMs()
-          }).catch((error: unknown) => {
-            console.warn(
-              `pipewire-recorder: syncing pre-roll: ${message(error)}`
-            );
-          });
-        }
-        // Default spool settings pass no flags either, so a persisted value would win the same way
-        if (
-          hasCapability(next, 'disk_spool') &&
-          spoolOutOfSync(event, get('spoolDir').trim(), spoolThresholdMib())
-        ) {
-          void sendSpool().catch((error: unknown) => {
-            console.warn(`pipewire-recorder: syncing spool: ${message(error)}`);
-          });
+        // When attached to an external service, let the running daemon's config win instead of pushing plugin defaults.
+        if (!attachedToService) {
+          if (event.bitrate_kbps !== Math.round(get('bitrateKbps'))) {
+            void sendOutputFormat().catch(() => {});
+          }
+          // Default pre-roll passes no flag, so a value persisted by the daemon would otherwise win over the setting
+          if (
+            typeof event.pre_roll_ms === 'number' &&
+            event.pre_roll_ms !== preRollMs()
+          ) {
+            void sendCommand({
+              cmd: 'set_pre_roll',
+              pre_roll_ms: preRollMs()
+            }).catch((error: unknown) => {
+              console.warn(
+                `pipewire-recorder: syncing pre-roll: ${message(error)}`
+              );
+            });
+          }
+          // Default spool settings pass no flags either, so a persisted value would win the same way
+          if (
+            hasCapability(next, 'disk_spool') &&
+            spoolOutOfSync(event, get('spoolDir').trim(), spoolThresholdMib())
+          ) {
+            void sendSpool().catch((error: unknown) => {
+              console.warn(
+                `pipewire-recorder: syncing spool: ${message(error)}`
+              );
+            });
+          }
         }
       }
       break;
@@ -934,6 +1307,7 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
     case 'error': {
       targetSync.resetDaemon();
       resetPendingManual();
+      resetPendingAutoFollow();
       setPendingSplit(null);
       setState('msg', `✗ ${event.message}`);
       break;
@@ -944,9 +1318,31 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
   }
 }
 
+/** Global flags for `enrich`; uses the attached daemon's active settings when attached. */
+function enrichGlobalArgs(): string[] {
+  if (!attachedToService || current.daemon !== 'running') {
+    return globalArgs();
+  }
+  const args: string[] = [];
+  const outputDir = current.output_dir.trim();
+  if (outputDir) {
+    args.push('--output-dir', outputDir);
+  }
+  args.push(`--enrichment=${current.enrichment_enabled ? 'true' : 'false'}`);
+  args.push(`--musicbrainz=${current.musicbrainz ? 'true' : 'false'}`);
+  args.push(`--lrclib=${current.lrclib ? 'true' : 'false'}`);
+  args.push(`--deezer-itunes=${current.deezer_itunes ? 'true' : 'false'}`);
+  args.push(
+    '--recheck-after-days',
+    String(Math.max(0, Math.round(get('enrichRecheckDays'))))
+  );
+  args.push('--language', current.language);
+  return args;
+}
+
 /** Runs `pipewire-recorder enrich` over the recorded FLAC files, streaming progress into `msg`. */
 function startEnrich(mode: EnrichMode): void {
-  const args = [...globalArgs(), 'enrich'];
+  const args = [...enrichGlobalArgs(), 'enrich'];
   if (mode === 'recheck') {
     args.push('--recheck');
   } else if (mode === 'force') {

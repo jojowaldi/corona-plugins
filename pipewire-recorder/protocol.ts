@@ -3,7 +3,17 @@
 export type PlaybackStatus = 'playing' | 'paused' | 'stopped' | 'unknown';
 export type TrackStatus = 'recording' | 'paused' | 'skipped' | 'invalidated';
 export type DaemonStatus = 'starting' | 'running' | 'stopped' | 'error';
+export type ServiceMode = 'attached' | 'embedded';
 export type OutputFormat = 'flac' | 'wav' | 'mp3' | 'opus' | 'ogg' | 'm4a';
+export type RecorderCapability =
+  | 'auto_follow'
+  | 'bit_exact'
+  | 'disk_spool'
+  | 'level_meter'
+  | 'multi_stream'
+  | 'silence_detection'
+  | 'split_recording'
+  | 'unix_socket';
 
 export type BitExactStatus =
   | 'verified'
@@ -170,6 +180,9 @@ export type RecorderSnapshot = {
   bitrate_kbps: number;
   mpris_player: string;
   pipewire_target: string;
+  auto_follow_enabled: boolean;
+  auto_follow_allowlist: string[];
+  active_mpris_player: string | null;
   enforce_unity_volume: boolean;
   bit_exact_strict: boolean;
   bit_exact_status: BitExactStatus | null;
@@ -257,6 +270,9 @@ export function initialSnapshot(defaults?: {
   deezer_itunes?: boolean;
 }): RecorderSnapshot {
   return {
+    active_mpris_player: null,
+    auto_follow_allowlist: [],
+    auto_follow_enabled: false,
     bit_exact_detail: null,
     bit_exact_status: null,
     bit_exact_strict: false,
@@ -557,6 +573,15 @@ export function parseEvent(line: string): IpcEvent | null {
     if (parsed.type === 'snapshot') {
       return {
         ...parsed,
+        active_mpris_player:
+          typeof parsed.active_mpris_player === 'string' &&
+          parsed.active_mpris_player.trim().length > 0
+            ? parsed.active_mpris_player.trim()
+            : null,
+        auto_follow_allowlist: normalizeStringArray(
+          parsed.auto_follow_allowlist
+        ),
+        auto_follow_enabled: parsed.auto_follow_enabled === true,
         bit_exact_detail:
           typeof parsed.bit_exact_detail === 'string'
             ? parsed.bit_exact_detail
@@ -642,6 +667,9 @@ export function applyEvent(
   switch (event.type) {
     case 'snapshot': {
       return {
+        active_mpris_player: event.active_mpris_player,
+        auto_follow_allowlist: event.auto_follow_allowlist,
+        auto_follow_enabled: event.auto_follow_enabled,
         bit_exact_detail: event.bit_exact_detail,
         bit_exact_status: event.bit_exact_status,
         bit_exact_strict: event.bit_exact_strict,
@@ -957,6 +985,152 @@ export function buildLevelMeterCommand(
   return intervalMs === undefined
     ? { cmd: 'set_level_meter', enabled }
     : { cmd: 'set_level_meter', enabled, interval_ms: Math.round(intervalMs) };
+}
+
+/** `get_snapshot` IPC command to request a fresh state snapshot from the daemon. */
+export function buildGetSnapshotCommand(): Record<string, string> {
+  return { cmd: 'get_snapshot' };
+}
+
+const MPRIS_BUS_PREFIX = 'org.mpris.mediaplayer2.';
+
+function stripMprisPrefix(name: string): string {
+  const trimmed = name.trim();
+  return trimmed.toLowerCase().startsWith(MPRIS_BUS_PREFIX)
+    ? trimmed.slice(MPRIS_BUS_PREFIX.length)
+    : trimmed;
+}
+
+/**
+ * Normalizes an MPRIS player name to its base short name (matching backend `mpris_base_name`):
+ * strips optional `org.mpris.MediaPlayer2.` prefix and any `.instance...` suffix while preserving
+ * reverse-DNS identifiers like `io.bassi.Amberol`.
+ */
+export function mprisBaseName(name: string): string {
+  const shortName = stripMprisPrefix(name);
+  const instanceIdx = shortName.toLowerCase().indexOf('.instance');
+  return instanceIdx > 0 ? shortName.slice(0, instanceIdx) : shortName;
+}
+
+/** Trims and case-insensitively deduplicates an auto-follow allowlist, preserving first-seen order. */
+export function normalizeAllowlist(allowlist: readonly string[]): string[] {
+  const deduped: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of allowlist) {
+    const item = raw.trim();
+    const key = item.toLowerCase();
+    if (item && !seen.has(key)) {
+      seen.add(key);
+      deduped.push(item);
+    }
+  }
+  return deduped;
+}
+
+/** `set_auto_follow` IPC command; omitting `allowlist` keeps the daemon's current list. */
+export function buildAutoFollowCommand(
+  enabled: boolean,
+  allowlist?: readonly string[]
+): Record<string, boolean | string | string[]> {
+  if (allowlist === undefined) {
+    return { cmd: 'set_auto_follow', enabled };
+  }
+  return {
+    allowlist: normalizeAllowlist(allowlist),
+    cmd: 'set_auto_follow',
+    enabled
+  };
+}
+
+/**
+ * Case-insensitive MPRIS filter match aligned with backend `matches_mpris_filter`:
+ * strips optional `org.mpris.MediaPlayer2.` prefix and matches exact short name,
+ * base name, prefix + `.`, or trailing reverse-DNS segment when `pattern` has no `.`.
+ */
+export function matchesMprisName(pattern: string, player: string): boolean {
+  const needle = stripMprisPrefix(pattern).toLowerCase();
+  const shortName = stripMprisPrefix(player).toLowerCase();
+  const baseName = mprisBaseName(player).toLowerCase();
+  if (!needle || !shortName) {
+    return false;
+  }
+  return (
+    shortName === needle ||
+    baseName === needle ||
+    shortName.startsWith(`${needle}.`) ||
+    (!needle.includes('.') && baseName.endsWith(`.${needle}`))
+  );
+}
+
+/**
+ * Toggles `player` in an auto-follow allowlist: removes all entries matching `player`
+ * via `matchesMprisName` if any match, otherwise appends `mprisBaseName(player)`.
+ */
+export function toggleAutoFollowAllowlist(
+  allowlist: readonly string[],
+  player: string
+): string[] {
+  const deduped = normalizeAllowlist(allowlist);
+  const candidate = player.trim();
+  if (!candidate) {
+    return deduped;
+  }
+  if (deduped.some((entry) => matchesMprisName(entry, candidate))) {
+    return deduped.filter((entry) => !matchesMprisName(entry, candidate));
+  }
+  const base = mprisBaseName(candidate);
+  return base ? [...deduped, base] : deduped;
+}
+
+/** Human-readable active source label, respecting auto-follow mode. */
+export function activeSourceLabel(snap: RecorderSnapshot): string {
+  if (snap.auto_follow_enabled) {
+    return snap.active_mpris_player || 'Auto-follow (waiting for player)';
+  }
+  return snap.mpris_player || snap.pipewire_target;
+}
+
+/** Auto-follow changes sent to the daemon but not yet confirmed by a snapshot; null = nothing pending. */
+export type PendingAutoFollow = {
+  allowlist: string[] | null;
+  enabled: boolean | null;
+};
+
+function sameStringListIgnoreCase(
+  a: readonly string[],
+  b: readonly string[]
+): boolean {
+  return (
+    a.length === b.length &&
+    a.every((item, i) => item.toLowerCase() === b[i]?.toLowerCase())
+  );
+}
+
+/**
+ * Keeps pending auto-follow toggle/allowlist over a stale snapshot so the UI
+ * does not flicker back; each part is cleared once the snapshot matches.
+ */
+export function reconcileAutoFollow(
+  snap: RecorderSnapshot,
+  pending: PendingAutoFollow
+): { pending: PendingAutoFollow; snap: RecorderSnapshot } {
+  const enabled =
+    pending.enabled !== null && snap.auto_follow_enabled !== pending.enabled
+      ? pending.enabled
+      : null;
+  const allowlist =
+    pending.allowlist !== null &&
+    !sameStringListIgnoreCase(snap.auto_follow_allowlist, pending.allowlist)
+      ? pending.allowlist
+      : null;
+  return {
+    pending: { allowlist, enabled },
+    snap: {
+      ...snap,
+      ...(allowlist === null ? {} : { auto_follow_allowlist: allowlist }),
+      ...(enabled === null ? {} : { auto_follow_enabled: enabled })
+    }
+  };
 }
 
 /**
@@ -1313,12 +1487,16 @@ export function widgetSummary(snap: RecorderSnapshot | null): {
       track.duration_ms > 0
         ? ` (${formatClock(track.captured_ms)} / ${formatClock(track.duration_ms)})`
         : '';
+    const followedInfo =
+      snap.auto_follow_enabled && snap.active_mpris_player
+        ? ` · ${snap.active_mpris_player}`
+        : '';
     const silentInfo = track.stream_silent
       ? ` · ${formatSilenceWarning(track.silent_ms, snap.language)}`
       : '';
     return {
       state: 'recording',
-      tooltip: `Recording · ${track.artist} – ${track.title}${progress}${silentInfo}`
+      tooltip: `Recording · ${track.artist} – ${track.title}${progress}${followedInfo}${silentInfo}`
     };
   }
   if (track && (track.status === 'skipped' || track.status === 'invalidated')) {
@@ -1327,6 +1505,25 @@ export function widgetSummary(snap: RecorderSnapshot | null): {
     return {
       state: 'skipped',
       tooltip: `${label} · ${track.artist} – ${track.title}${why}`
+    };
+  }
+  if (snap.auto_follow_enabled) {
+    if (snap.player) {
+      const source = snap.active_mpris_player || 'auto-follow';
+      return {
+        state: 'ready',
+        tooltip: `PipeWire Recorder · Ready (${source} ${snap.player.status})`
+      };
+    }
+    if (snap.active_mpris_player) {
+      return {
+        state: 'ready',
+        tooltip: `PipeWire Recorder · Following ${snap.active_mpris_player}`
+      };
+    }
+    return {
+      state: 'ready',
+      tooltip: `PipeWire Recorder · ${activeSourceLabel(snap)}`
     };
   }
   if (snap.player) {

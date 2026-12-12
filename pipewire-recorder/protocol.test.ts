@@ -3,8 +3,11 @@ import {
   type NodeState,
   type TargetPair,
   type TargetSettingKey,
+  activeSourceLabel,
   applyEvent,
   bitExactBadge,
+  buildAutoFollowCommand,
+  buildGetSnapshotCommand,
   buildLevelMeterCommand,
   buildManualCommand,
   createTargetSync,
@@ -22,11 +25,16 @@ import {
   isLossy,
   levelBand,
   linearToPercent,
+  matchesMprisName,
   mergeAudioLevels,
+  mprisBaseName,
+  normalizeAllowlist,
   parseEvent,
   percentToLinear,
+  reconcileAutoFollow,
   reconcileManual,
   spoolOutOfSync,
+  toggleAutoFollowAllowlist,
   toggleManualTarget,
   tuningArgs,
   widgetSummary
@@ -1441,4 +1449,377 @@ function createFakeTimers(): {
   // Echo for the trimmed first write consumes cleanly and cancels its timer
   sync.onSettingChange('mprisPlayer', ' vlc ');
   check('trimmed echo cancels echo timer', timers.activeCount(), 0);
+}
+
+// #33 & #34: unix_socket / get_snapshot & auto_follow snapshot parsing, helpers, and widget summary
+{
+  // Backwards-compatible defaults on legacy snapshot without auto_follow fields
+  check('legacy auto_follow_enabled default', snap.auto_follow_enabled, false);
+  checkJson(
+    'legacy auto_follow_allowlist default',
+    snap.auto_follow_allowlist,
+    []
+  );
+  check('legacy active_mpris_player default', snap.active_mpris_player, null);
+  check(
+    'legacy hasCapability unix_socket false',
+    hasCapability(snap, 'unix_socket'),
+    false
+  );
+  check(
+    'legacy hasCapability auto_follow false',
+    hasCapability(snap, 'auto_follow'),
+    false
+  );
+
+  // Command helpers
+  checkJson('get_snapshot command', buildGetSnapshotCommand(), {
+    cmd: 'get_snapshot'
+  });
+  checkJson(
+    'auto_follow command without allowlist',
+    buildAutoFollowCommand(true),
+    {
+      cmd: 'set_auto_follow',
+      enabled: true
+    }
+  );
+  checkJson(
+    'auto_follow command off without allowlist',
+    buildAutoFollowCommand(false),
+    {
+      cmd: 'set_auto_follow',
+      enabled: false
+    }
+  );
+  checkJson(
+    'auto_follow command with allowlist deduplicates case-insensitively',
+    buildAutoFollowCommand(true, [' amberol ', 'AMBEROL', '  ', 'mpd']),
+    {
+      allowlist: ['amberol', 'mpd'],
+      cmd: 'set_auto_follow',
+      enabled: true
+    }
+  );
+  checkJson(
+    'auto_follow command clearing allowlist',
+    buildAutoFollowCommand(true, []),
+    {
+      allowlist: [],
+      cmd: 'set_auto_follow',
+      enabled: true
+    }
+  );
+
+  // Snapshot with #33/#34 capabilities and auto_follow fields
+  const autoFollowRaw = parseEvent(
+    JSON.stringify({
+      active_mpris_player: 'amberol',
+      auto_follow_allowlist: ['amberol', 42, 'mpd'],
+      auto_follow_enabled: true,
+      bitrate_kbps: 320,
+      capabilities: ['unix_socket', 'auto_follow'],
+      capturing: false,
+      deezer_itunes: false,
+      enforce_unity_volume: true,
+      enrichment_enabled: false,
+      index_count: 5,
+      language: 'en',
+      lrclib: true,
+      manual_recording: false,
+      mpris_player: 'vlc',
+      musicbrainz: true,
+      output_dir: '/home/user/Music/Recordings',
+      output_format: 'flac',
+      pipewire_target: 'vlc',
+      player: {
+        bus: 'org.mpris.MediaPlayer2.amberol',
+        status: 'playing',
+        volume: 1
+      },
+      pw_node: null,
+      recording_enabled: true,
+      track: null,
+      track_end_grace_ms: 3000,
+      type: 'snapshot',
+      virtual_sink: {
+        active: false,
+        enabled: false,
+        playback_name: 'PipeWire Recorder Playback',
+        playback_node_name: 'pipewire_recorder_capture.playback',
+        routed: false,
+        sink_name: 'pipewire_recorder_capture'
+      }
+    })
+  );
+  check('auto_follow snapshot parsed', autoFollowRaw?.type, 'snapshot');
+  const autoSnap = autoFollowRaw
+    ? applyEvent(initialSnapshot(), autoFollowRaw)
+    : initialSnapshot();
+
+  check(
+    'auto_follow snapshot has unix_socket',
+    hasCapability(autoSnap, 'unix_socket'),
+    true
+  );
+  check(
+    'auto_follow snapshot has auto_follow',
+    hasCapability(autoSnap, 'auto_follow'),
+    true
+  );
+  check('auto_follow_enabled true', autoSnap.auto_follow_enabled, true);
+  checkJson('auto_follow_allowlist filtered', autoSnap.auto_follow_allowlist, [
+    'amberol',
+    'mpd'
+  ]);
+  check('active_mpris_player parsed', autoSnap.active_mpris_player, 'amberol');
+
+  // Empty/whitespace active_mpris_player normalizes to null
+  const blankActive = parseEvent(
+    '{"type":"snapshot","auto_follow_enabled":true,"active_mpris_player":"   "}'
+  );
+  check(
+    'blank active_mpris_player normalizes to null',
+    blankActive?.type === 'snapshot' ? blankActive.active_mpris_player : 'bad',
+    null
+  );
+
+  // MPRIS base name normalization (reverse-DNS & instance suffixes)
+  check(
+    'mprisBaseName preserves reverse-DNS io.bassi.Amberol',
+    mprisBaseName('io.bassi.Amberol'),
+    'io.bassi.Amberol'
+  );
+  check(
+    'mprisBaseName strips instance suffix from reverse-DNS player',
+    mprisBaseName('org.gnome.Lollypop.instance_42'),
+    'org.gnome.Lollypop'
+  );
+  check(
+    'mprisBaseName strips D-Bus prefix and instance suffix',
+    mprisBaseName('org.mpris.MediaPlayer2.io.bassi.Amberol.instance1234'),
+    'io.bassi.Amberol'
+  );
+  check(
+    'mprisBaseName strips instance suffix from simple player',
+    mprisBaseName('firefox.instance_1_234'),
+    'firefox'
+  );
+  check('mprisBaseName keeps simple name', mprisBaseName('vlc'), 'vlc');
+
+  // Allowlist normalization
+  checkJson(
+    'normalizeAllowlist trims and deduplicates case-insensitively',
+    normalizeAllowlist([' Amberol ', 'amberol', '  ', 'mpd', 'MPD']),
+    ['Amberol', 'mpd']
+  );
+
+  // MPRIS name matching
+  check(
+    'matchesMprisName exact case-insensitive',
+    matchesMprisName('Firefox', 'firefox'),
+    true
+  );
+  check(
+    'matchesMprisName instance suffix',
+    matchesMprisName('firefox', 'firefox.instance_1_234'),
+    true
+  );
+  check(
+    'matchesMprisName trailing reverse-DNS segment',
+    matchesMprisName('amberol', 'io.bassi.Amberol'),
+    true
+  );
+  check(
+    'matchesMprisName trailing reverse-DNS segment with instance suffix',
+    matchesMprisName('amberol', 'io.bassi.Amberol.instance123'),
+    true
+  );
+  check(
+    'matchesMprisName strips org.mpris.MediaPlayer2 prefix from pattern',
+    matchesMprisName('org.mpris.MediaPlayer2.amberol', 'io.bassi.Amberol'),
+    true
+  );
+  check(
+    'matchesMprisName base name matches reverse-DNS instance',
+    matchesMprisName('io.bassi.Amberol', 'io.bassi.Amberol.instance123'),
+    true
+  );
+  check(
+    'matchesMprisName dotted pattern does not match trailing segment',
+    matchesMprisName('bassi.Amberol', 'io.bassi.Amberol'),
+    false
+  );
+  check(
+    'matchesMprisName rejects partial non-dot prefix',
+    matchesMprisName('fire', 'firefox'),
+    false
+  );
+  check(
+    'matchesMprisName rejects empty',
+    matchesMprisName('', 'firefox'),
+    false
+  );
+
+  // Allowlist toggling
+  checkJson(
+    'toggleAutoFollowAllowlist adds player',
+    toggleAutoFollowAllowlist([], 'amberol'),
+    ['amberol']
+  );
+  checkJson(
+    'toggleAutoFollowAllowlist adds reverse-DNS base name without truncating',
+    toggleAutoFollowAllowlist([], 'io.bassi.Amberol.instance123'),
+    ['io.bassi.Amberol']
+  );
+  checkJson(
+    'toggleAutoFollowAllowlist removes case-insensitively',
+    toggleAutoFollowAllowlist(['Amberol', 'mpd'], 'amberol'),
+    ['mpd']
+  );
+  checkJson(
+    'toggleAutoFollowAllowlist removes all entries matching a reverse-DNS player',
+    toggleAutoFollowAllowlist(
+      ['amberol', 'io.bassi.Amberol', 'mpd'],
+      'io.bassi.Amberol.instance123'
+    ),
+    ['mpd']
+  );
+  checkJson(
+    'toggleAutoFollowAllowlist deduplicates and trims',
+    toggleAutoFollowAllowlist(['Amberol', 'amberol', ' mpd '], ' vlc '),
+    ['Amberol', 'mpd', 'vlc']
+  );
+  checkJson(
+    'toggleAutoFollowAllowlist ignores blank player',
+    toggleAutoFollowAllowlist(['amberol'], '   '),
+    ['amberol']
+  );
+
+  // Active source label
+  check(
+    'activeSourceLabel auto-follow on with active player',
+    activeSourceLabel(autoSnap),
+    'amberol'
+  );
+  check(
+    'activeSourceLabel auto-follow on idle',
+    activeSourceLabel({ ...autoSnap, active_mpris_player: null }),
+    'Auto-follow (waiting for player)'
+  );
+  check(
+    'activeSourceLabel auto-follow off uses mpris_player',
+    activeSourceLabel({
+      ...autoSnap,
+      auto_follow_enabled: false,
+      mpris_player: 'vlc',
+      pipewire_target: 'alsa_output.speakers'
+    }),
+    'vlc'
+  );
+  check(
+    'activeSourceLabel auto-follow off falls back to pipewire_target',
+    activeSourceLabel({
+      ...autoSnap,
+      auto_follow_enabled: false,
+      mpris_player: '',
+      pipewire_target: 'alsa_input.usb_mic'
+    }),
+    'alsa_input.usb_mic'
+  );
+  check(
+    'activeSourceLabel auto-follow off empty',
+    activeSourceLabel({
+      ...autoSnap,
+      auto_follow_enabled: false,
+      mpris_player: '',
+      pipewire_target: ''
+    }),
+    ''
+  );
+
+  // Pending auto-follow reconciliation
+  const staleAf = reconcileAutoFollow(
+    {
+      ...initialSnapshot(),
+      auto_follow_allowlist: ['vlc'],
+      auto_follow_enabled: false
+    },
+    { allowlist: ['amberol', 'mpd'], enabled: true }
+  );
+  check(
+    'reconcileAutoFollow keeps pending enabled',
+    staleAf.snap.auto_follow_enabled,
+    true
+  );
+  checkJson(
+    'reconcileAutoFollow keeps pending allowlist',
+    staleAf.snap.auto_follow_allowlist,
+    ['amberol', 'mpd']
+  );
+  checkJson('reconcileAutoFollow stays pending', staleAf.pending, {
+    allowlist: ['amberol', 'mpd'],
+    enabled: true
+  });
+  const confirmedAf = reconcileAutoFollow(
+    {
+      ...initialSnapshot(),
+      auto_follow_allowlist: ['amberol', 'mpd'],
+      auto_follow_enabled: true
+    },
+    { allowlist: ['Amberol', 'mpd'], enabled: true }
+  );
+  checkJson(
+    'reconcileAutoFollow clears confirmed pending (case-insensitive)',
+    confirmedAf.pending,
+    {
+      allowlist: null,
+      enabled: null
+    }
+  );
+
+  // Widget summary with auto-follow enabled
+  const afReadyWidget = widgetSummary(autoSnap);
+  check('widget auto-follow ready state', afReadyWidget.state, 'ready');
+  check(
+    'widget auto-follow ready tooltip',
+    afReadyWidget.tooltip,
+    'PipeWire Recorder · Ready (amberol playing)'
+  );
+
+  const afFollowingWidget = widgetSummary({
+    ...autoSnap,
+    player: null
+  });
+  check(
+    'widget auto-follow following tooltip',
+    afFollowingWidget.tooltip,
+    'PipeWire Recorder · Following amberol'
+  );
+
+  const afWaitingWidget = widgetSummary({
+    ...autoSnap,
+    active_mpris_player: null,
+    player: null
+  });
+  check(
+    'widget auto-follow waiting tooltip',
+    afWaitingWidget.tooltip,
+    'PipeWire Recorder · Auto-follow (waiting for player)'
+  );
+
+  const afRecordingWidget = widgetSummary({
+    ...autoSnap,
+    track: snap.track
+  });
+  check(
+    'widget auto-follow recording state',
+    afRecordingWidget.state,
+    'recording'
+  );
+  check(
+    'widget auto-follow recording tooltip',
+    afRecordingWidget.tooltip,
+    'Recording · Daft Punk – Digital Love (0:42 / 4:58) · amberol'
+  );
 }

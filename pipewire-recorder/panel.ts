@@ -48,6 +48,7 @@ import {
   type NodeState,
   type RecorderSnapshot,
   type TrackState,
+  activeSourceLabel,
   bitExactBadge,
   formatBytes,
   formatChannelSource,
@@ -60,7 +61,9 @@ import {
   isMultiStreamLayout,
   levelBand,
   linearToPercent,
+  matchesMprisName,
   matchesPipeWireTarget,
+  mprisBaseName,
   percentToLinear
 } from './protocol.ts';
 import {
@@ -68,6 +71,7 @@ import {
   enriching,
   message,
   recentTracks,
+  serviceMode,
   snapshot,
   splitting,
   streams
@@ -133,12 +137,12 @@ export default class Panel extends View {
     this.targetInput = InputState('vlc', get('pipewireTarget'));
     this.manualTitleInput = InputState('Optional title', '');
     const commitTarget = (_e: unknown, cx: Context): void => {
-      // Saved atomically as settings, so a change sticks while offline without splitting `set_target`
+      // Saved atomically as settings (or pushed via IPC when attached), without splitting `set_target`
       const mprisPlayer = this.playerInput.value().trim();
       const pipewireTarget = this.targetInput.value().trim();
       if (
-        mprisPlayer === get('mprisPlayer') &&
-        pipewireTarget === get('pipewireTarget')
+        mprisPlayer === this.settingValue('mprisPlayer') &&
+        pipewireTarget === this.settingValue('pipewireTarget')
       ) {
         return;
       }
@@ -296,16 +300,103 @@ export default class Panel extends View {
     return root;
   }
 
+  private settingValue(
+    key: keyof Settings,
+    snap: RecorderSnapshot | null = snapshot(),
+    attached = serviceMode() === 'attached'
+  ): Value {
+    if (attached && snap?.daemon === 'running') {
+      switch (key) {
+        case 'outputDir': {
+          return snap.output_dir;
+        }
+        case 'outputFormat': {
+          return snap.output_format;
+        }
+        case 'bitrateKbps': {
+          return snap.bitrate_kbps;
+        }
+        case 'mprisPlayer': {
+          return snap.mpris_player;
+        }
+        case 'pipewireTarget': {
+          return snap.pipewire_target;
+        }
+        case 'virtualSink': {
+          return snap.virtual_sink.enabled;
+        }
+        case 'enforceUnityVolume': {
+          return snap.enforce_unity_volume;
+        }
+        case 'enrichment': {
+          return snap.enrichment_enabled;
+        }
+        case 'enrichMusicbrainz': {
+          return snap.musicbrainz;
+        }
+        case 'enrichLyrics': {
+          return snap.lrclib;
+        }
+        case 'enrichFallback': {
+          return snap.deezer_itunes;
+        }
+        case 'trackEndGraceMs': {
+          return snap.track_end_grace_ms;
+        }
+        case 'preRollMs': {
+          return typeof snap.pre_roll_ms === 'number'
+            ? snap.pre_roll_ms
+            : get('preRollMs');
+        }
+        case 'spoolDir': {
+          return snap.spool_dir === undefined
+            ? get('spoolDir')
+            : (snap.spool_dir ?? '');
+        }
+        case 'spoolThresholdMib': {
+          return typeof snap.spool_threshold_mib === 'number'
+            ? snap.spool_threshold_mib
+            : get('spoolThresholdMib');
+        }
+        case 'language': {
+          return snap.language === 'en' || snap.language === 'de'
+            ? snap.language
+            : 'auto';
+        }
+        default: {
+          break;
+        }
+      }
+    }
+    return get(key);
+  }
+
   private openSettings(cx: Context): void {
-    // Settings may have changed in the settings app since the inputs were filled
-    this.playerInput.set_value(get('mprisPlayer'));
-    this.targetInput.set_value(get('pipewireTarget'));
-    this.bitrateInput.set_value(String(get('bitrateKbps')));
+    const snap = snapshot();
+    const attached = serviceMode() === 'attached';
+    // Settings may have changed in the settings app or external daemon since the inputs were filled
+    this.playerInput.set_value(
+      String(this.settingValue('mprisPlayer', snap, attached))
+    );
+    this.targetInput.set_value(
+      String(this.settingValue('pipewireTarget', snap, attached))
+    );
+    this.bitrateInput.set_value(
+      String(this.settingValue('bitrateKbps', snap, attached))
+    );
     this.recheckDaysInput.set_value(String(get('enrichRecheckDays')));
-    this.graceInput.set_value(String(get('trackEndGraceMs')));
-    this.preRollInput.set_value(String(get('preRollMs')));
-    this.spoolThresholdInput.set_value(String(get('spoolThresholdMib')));
-    this.spoolDirInput.set_value(get('spoolDir'));
+    this.graceInput.set_value(
+      String(this.settingValue('trackEndGraceMs', snap, attached))
+    );
+    this.preRollInput.set_value(
+      String(this.settingValue('preRollMs', snap, attached))
+    );
+    this.spoolThresholdInput.set_value(
+      String(this.settingValue('spoolThresholdMib', snap, attached))
+    );
+    this.spoolDirInput.set_value(
+      String(this.settingValue('spoolDir', snap, attached))
+    );
     this.page = 'settings';
     cx.notify();
   }
@@ -325,7 +416,7 @@ export default class Panel extends View {
       const raw = input.value().trim();
       const parsed = raw ? Number(raw) : Number.NaN;
       if (!Number.isFinite(parsed)) {
-        input.set_value(String(get(key)));
+        input.set_value(String(this.settingValue(key)));
         return;
       }
       const value = Math.max(min, Math.min(max, Math.round(parsed)));
@@ -337,7 +428,7 @@ export default class Panel extends View {
   }
 
   private setSetting(key: keyof Settings, value: Value, cx: Context): void {
-    if (get(key) !== value) {
+    if (this.settingValue(key) !== value) {
       this.run('setSetting', { key, value }, cx);
     }
   }
@@ -346,7 +437,9 @@ export default class Panel extends View {
     theme: Theme,
     key: keyof Settings,
     title: string,
-    desc: string
+    desc: string,
+    snap: RecorderSnapshot | null,
+    attached: boolean
   ): Element {
     return row(
       theme,
@@ -354,18 +447,21 @@ export default class Panel extends View {
       desc,
       new Switch(`pwr-set-${key}`)
         .size('small')
-        .checked(get(key) === true)
+        .checked(this.settingValue(key, snap, attached) === true)
         .on_change((on, cx) => this.setSetting(key, on, cx))
     );
   }
 
   private settingsPage(snap: RecorderSnapshot | null, theme: Theme): Element[] {
     const running = snap?.daemon === 'running';
+    const attached = serviceMode() === 'attached';
     const outputDir = running ? snap.output_dir : get('outputDir');
-    const format = get('outputFormat');
+    const format =
+      attached && running ? snap.output_format : get('outputFormat');
+    const languageValue = String(this.settingValue('language', snap, attached));
     const bitrateDesc = !isLossy(format)
       ? 'Ignored for lossless formats'
-      : running && snap.bitrate_kbps !== get('bitrateKbps')
+      : !attached && running && snap.bitrate_kbps !== get('bitrateKbps')
         ? `Clamped by the codec to ${snap.bitrate_kbps} kbps`
         : 'Target bitrate of lossy formats';
     const isEnriching = enriching();
@@ -410,19 +506,35 @@ export default class Panel extends View {
             theme,
             'autoStart',
             'Start automatically',
-            'Record as soon as the recorder starts'
+            'Record as soon as the recorder starts',
+            snap,
+            attached
+          ),
+          this.switchRow(
+            theme,
+            'attachToService',
+            'Attach to background service',
+            attached
+              ? 'Connected to shared background daemon via Unix socket'
+              : 'Connect to a running daemon over its Unix socket when available',
+            snap,
+            attached
           ),
           this.switchRow(
             theme,
             'notifyOnSave',
             'Save notifications',
-            'Show a desktop notification when a track is saved'
+            'Show a desktop notification when a track is saved',
+            snap,
+            attached
           ),
           this.switchRow(
             theme,
             'hideWhenIdle',
             'Hide bar button when idle',
-            'Show the bar button only while recording'
+            'Show the bar button only while recording',
+            snap,
+            attached
           )
         ])
       ),
@@ -489,7 +601,11 @@ export default class Panel extends View {
           div()
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child('Or click a detected player on the Streams tab.')
+            .child(
+              running && snap.auto_follow_enabled
+                ? 'Auto-follow is active on the Streams tab; fixed targets apply when it is off.'
+                : 'Or click a detected player on the Streams tab.'
+            )
         ])
       ),
       section(
@@ -500,13 +616,17 @@ export default class Panel extends View {
             theme,
             'virtualSink',
             'Virtual capture sink',
-            'Record at 100%, listen through a separate loopback'
+            'Record at 100%, listen through a separate loopback',
+            snap,
+            attached
           ),
           this.switchRow(
             theme,
             'enforceUnityVolume',
             'Enforce 100% stream volume',
-            'Reset volume at track start, discard attenuated takes'
+            'Reset volume at track start, discard attenuated takes',
+            snap,
+            attached
           )
         ])
       ),
@@ -521,25 +641,33 @@ export default class Panel extends View {
             theme,
             'enrichment',
             'Online enrichment',
-            'Genre, date, ISRC, lyrics and covers for new tracks'
+            'Genre, date, ISRC, lyrics and covers for new tracks',
+            snap,
+            attached
           ),
           this.switchRow(
             theme,
             'enrichMusicbrainz',
             'MusicBrainz',
-            'Tags, genre and cover art (Cover Art Archive)'
+            'Tags, genre and cover art (Cover Art Archive)',
+            snap,
+            attached
           ),
           this.switchRow(
             theme,
             'enrichLyrics',
             'LRCLIB lyrics',
-            'Synced and plain lyrics'
+            'Synced and plain lyrics',
+            snap,
+            attached
           ),
           this.switchRow(
             theme,
             'enrichFallback',
             'Deezer/iTunes fallback',
-            'Fills genre, date, ISRC and covers MusicBrainz missed'
+            'Fills genre, date, ISRC and covers MusicBrainz missed',
+            snap,
+            attached
           ),
           row(
             theme,
@@ -640,7 +768,7 @@ export default class Panel extends View {
               (id, cx) => this.setSetting('language', id, cx)
             )
               .w_32()
-              .value(get('language'))
+              .value(languageValue)
           )
         ])
       )
@@ -664,6 +792,7 @@ export default class Panel extends View {
   }
 
   private header(snap: RecorderSnapshot | null, theme: Theme): Element {
+    const attached = serviceMode() === 'attached';
     const isManual =
       snap?.daemon === 'running' &&
       (snap.manual_recording || snap.track?.manual === true);
@@ -684,16 +813,24 @@ export default class Panel extends View {
               : !snap.recording_enabled
                 ? 'Paused'
                 : isRecording
-                  ? 'Recording'
-                  : snap.player
-                    ? `Ready · ${snap.mpris_player}`
-                    : snap.mpris_player
-                      ? `Waiting for ${snap.mpris_player}`
-                      : snap.pipewire_target
-                        ? `Ready · ${snap.pipewire_target}`
-                        : snap.manual_targets.length > 0
-                          ? `Ready · ${snap.manual_targets.length} manual ${snap.manual_targets.length === 1 ? 'source' : 'sources'}`
-                          : 'No player selected';
+                  ? snap.auto_follow_enabled && snap.active_mpris_player
+                    ? `Recording · ${snap.active_mpris_player}`
+                    : 'Recording'
+                  : snap.auto_follow_enabled
+                    ? snap.player && snap.active_mpris_player
+                      ? `Ready · ${snap.active_mpris_player}`
+                      : snap.active_mpris_player
+                        ? `Following · ${snap.active_mpris_player}`
+                        : activeSourceLabel(snap)
+                    : snap.player
+                      ? `Ready · ${snap.mpris_player}`
+                      : snap.mpris_player
+                        ? `Waiting for ${snap.mpris_player}`
+                        : snap.pipewire_target
+                          ? `Ready · ${snap.pipewire_target}`
+                          : snap.manual_targets.length > 0
+                            ? `Ready · ${snap.manual_targets.length} manual ${snap.manual_targets.length === 1 ? 'source' : 'sources'}`
+                            : 'No player selected';
 
     const dotColor = isRecording
       ? RECORDING_DOT
@@ -727,12 +864,38 @@ export default class Panel extends View {
           .flex_1()
           .min_w_0()
           .child(
-            div()
-              .text_lg()
-              .font_semibold()
-              .truncate()
+            h_flex()
+              .items_center()
+              .gap_1p5()
+              .min_w_0()
               .child(
-                this.page === 'settings' ? 'Settings' : 'PipeWire Recorder'
+                div()
+                  .text_lg()
+                  .font_semibold()
+                  .truncate()
+                  .child(
+                    this.page === 'settings' ? 'Settings' : 'PipeWire Recorder'
+                  )
+              )
+              .when(
+                this.page === 'main' && attached && snap?.daemon === 'running',
+                (el) =>
+                  el.child(
+                    div()
+                      .id('pwr-service-badge')
+                      .flex_none()
+                      .px_1p5()
+                      .py_0p5()
+                      .rounded_md()
+                      .bg(tintedBg(ONLINE_DOT, 0.16))
+                      .text_xs()
+                      .font_medium()
+                      .text_color(ONLINE_DOT)
+                      .tooltip(
+                        'Connected to the shared background pipewire-recorder service via Unix socket'
+                      )
+                      .child('Shared service')
+                  )
               )
           )
           .child(
@@ -761,7 +924,11 @@ export default class Panel extends View {
         )
       )
       .child(
-        headerButton('pwr-restart', 'icons/refresh-cw.svg', 'Restart daemon')
+        headerButton(
+          'pwr-restart',
+          'icons/refresh-cw.svg',
+          attached ? 'Reconnect to service' : 'Restart daemon'
+        )
           .outline()
           .loading(this.busy.has('restart'))
           .on_click((_e, cx) => this.run('restart', null, cx))
@@ -1054,6 +1221,38 @@ export default class Panel extends View {
     manualRow: Element,
     theme: Theme
   ): Element {
+    const idleTitle = snap.auto_follow_enabled
+      ? snap.player
+        ? snap.active_mpris_player
+          ? `No active track · ${snap.active_mpris_player}`
+          : 'No active track'
+        : snap.active_mpris_player
+          ? `Following ${snap.active_mpris_player}`
+          : activeSourceLabel(snap)
+      : snap.player
+        ? 'No active track'
+        : snap.mpris_player
+          ? `Waiting for ${snap.mpris_player}`
+          : snap.pipewire_target
+            ? `Ready · ${snap.pipewire_target}`
+            : snap.manual_targets.length > 0
+              ? `Ready · ${snap.manual_targets.length} manual ${snap.manual_targets.length === 1 ? 'source' : 'sources'}`
+              : 'No player selected';
+
+    const idleDesc = snap.auto_follow_enabled
+      ? snap.player
+        ? `Player status: ${snap.player.status}`
+        : snap.auto_follow_allowlist.length > 0
+          ? `Allowlist: ${snap.auto_follow_allowlist.join(', ')}`
+          : 'Start playback in any MPRIS player to record automatically'
+      : snap.player
+        ? `Player status: ${snap.player.status}`
+        : snap.mpris_player
+          ? 'Start playback to record automatically'
+          : canStartManual
+            ? 'Start a manual recording below'
+            : 'Choose a stream or device on the Streams tab';
+
     const idleContent = v_flex()
       .gap_2()
       .child(
@@ -1061,27 +1260,7 @@ export default class Panel extends View {
           .items_center()
           .gap_2p5()
           .child(tile(theme, 'icons/music.svg'))
-          .child(
-            text(
-              theme,
-              snap.player
-                ? 'No active track'
-                : snap.mpris_player
-                  ? `Waiting for ${snap.mpris_player}`
-                  : snap.pipewire_target
-                    ? `Ready · ${snap.pipewire_target}`
-                    : snap.manual_targets.length > 0
-                      ? `Ready · ${snap.manual_targets.length} manual ${snap.manual_targets.length === 1 ? 'source' : 'sources'}`
-                      : 'No player selected',
-              snap.player
-                ? `Player status: ${snap.player.status}`
-                : snap.mpris_player
-                  ? 'Start playback to record automatically'
-                  : canStartManual
-                    ? 'Start a manual recording below'
-                    : 'Choose a stream or device on the Streams tab'
-            )
-          )
+          .child(text(theme, idleTitle, idleDesc))
       );
     if (quality) {
       idleContent.child(
@@ -1115,6 +1294,20 @@ export default class Panel extends View {
       .child(trackHeader(track, 'Unknown title', theme));
 
     const autoPills: Element[] = [];
+    if (snap.auto_follow_enabled && snap.active_mpris_player) {
+      autoPills.push(
+        div()
+          .id('pwr-auto-follow-pill')
+          .flex_none()
+          .px_1p5()
+          .py_0p5()
+          .rounded_md()
+          .bg(theme.muted)
+          .text_xs()
+          .text_color(theme.muted_foreground)
+          .child(`Auto-follow · ${snap.active_mpris_player}`)
+      );
+    }
     if (quality) {
       autoPills.push(qualityBadge(quality, theme));
     }
@@ -1177,6 +1370,9 @@ export default class Panel extends View {
     loopback: AudioNode | null,
     theme: Theme
   ): Element {
+    const routedSource = snap.auto_follow_enabled
+      ? snap.active_mpris_player || 'player'
+      : snap.mpris_player || snap.pipewire_target || 'player';
     const rows: Element[] = [
       h_flex()
         .items_center()
@@ -1187,7 +1383,7 @@ export default class Panel extends View {
             'Virtual capture sink',
             snap.virtual_sink.enabled
               ? snap.virtual_sink.routed
-                ? `Active · ${snap.mpris_player || snap.pipewire_target || 'player'} routed at 100%`
+                ? `Active · ${routedSource} routed at 100%`
                 : 'Active · waiting for player stream'
               : 'Decouple listening volume from 100% capture'
           )
@@ -1354,6 +1550,8 @@ export default class Panel extends View {
     const players = info?.mpris_players ?? [];
     const nodes = info?.pipewire_nodes ?? [];
     const supportsMultiStream = hasCapability(snap, 'multi_stream');
+    const supportsAutoFollow = hasCapability(snap, 'auto_follow');
+    const autoFollowActive = supportsAutoFollow && snap.auto_follow_enabled;
 
     const parts: Element[] = [
       h_flex()
@@ -1369,9 +1567,13 @@ export default class Panel extends View {
             .truncate()
             .text_color(theme.muted_foreground)
             .child(
-              supportsMultiStream
-                ? 'Click to set target · Check boxes for manual multi-stream'
-                : 'Click a player to switch target'
+              autoFollowActive
+                ? supportsMultiStream
+                  ? 'Check players for allowlist · Boxes below for multi-stream'
+                  : 'Check players to restrict auto-follow'
+                : supportsMultiStream
+                  ? 'Click to set target · Check boxes for manual multi-stream'
+                  : 'Click a player to switch target'
             )
         )
         .child(
@@ -1384,6 +1586,58 @@ export default class Panel extends View {
             .on_click((_e, cx) => this.run('refreshStreams', null, cx))
         )
     ];
+
+    if (supportsAutoFollow) {
+      const autoFollowRows: Element[] = [
+        row(
+          theme,
+          'Auto-follow active player',
+          snap.auto_follow_enabled
+            ? snap.active_mpris_player
+              ? `Following ${snap.active_mpris_player}`
+              : 'Waiting for an active player'
+            : 'Automatically switch to whichever MPRIS player starts playing',
+          new Switch('pwr-auto-follow')
+            .size('small')
+            .checked(snap.auto_follow_enabled)
+            .on_change((on, cx) =>
+              this.run('setAutoFollow', { enabled: on }, cx)
+            )
+        )
+      ];
+      if (snap.auto_follow_enabled) {
+        autoFollowRows.push(
+          h_flex()
+            .items_center()
+            .gap_2()
+            .child(
+              text(
+                theme,
+                snap.auto_follow_allowlist.length === 0
+                  ? 'Following any player'
+                  : `Allowlist (${snap.auto_follow_allowlist.length})`,
+                snap.auto_follow_allowlist.length === 0
+                  ? 'Check players below to limit auto-follow'
+                  : snap.auto_follow_allowlist.join(', ')
+              )
+            )
+            .when(snap.auto_follow_allowlist.length > 0, (el) =>
+              el.child(
+                new Button('pwr-auto-follow-clear')
+                  .cursor_pointer()
+                  .ghost()
+                  .size('small')
+                  .label('Clear (Any)')
+                  .loading(this.busy.has('clearAutoFollowAllowlist'))
+                  .on_click((_e, cx) =>
+                    this.run('clearAutoFollowAllowlist', null, cx)
+                  )
+              )
+            )
+        );
+      }
+      parts.push(section(theme, 'Auto-follow', group(theme, autoFollowRows)));
+    }
 
     if (supportsMultiStream && snap.manual_targets.length > 0) {
       parts.push(
@@ -1427,18 +1681,105 @@ export default class Panel extends View {
           : group(
               theme,
               players.map((p, idx) => {
-                const currentPlayer = snap.mpris_player.toLowerCase();
-                const selected =
-                  currentPlayer.length > 0 &&
-                  (p.short_name.toLowerCase() === currentPlayer ||
-                    p.short_name.toLowerCase().startsWith(`${currentPlayer}.`));
+                const base = mprisBaseName(p.short_name) || p.short_name;
+                if (autoFollowActive) {
+                  const isFollowed =
+                    snap.active_mpris_player !== null &&
+                    matchesMprisName(snap.active_mpris_player, p.short_name);
+                  const isAllowed = snap.auto_follow_allowlist.some((entry) =>
+                    matchesMprisName(entry, p.short_name)
+                  );
+                  const togglePlayer = (_e: unknown, cx: Context): void => {
+                    this.run(
+                      'toggleAutoFollowPlayer',
+                      { player: p.short_name },
+                      cx
+                    );
+                  };
+                  return h_flex()
+                    .id(`pwr-mpris-${idx}`)
+                    .items_center()
+                    .gap_2()
+                    .child(
+                      new Checkbox(`pwr-mpris-allow-${idx}`)
+                        .size('small')
+                        .checked(isAllowed)
+                        .tooltip(
+                          isAllowed
+                            ? 'Remove from auto-follow allowlist'
+                            : 'Add to auto-follow allowlist'
+                        )
+                        .on_change((_checked, cx) => togglePlayer(null, cx))
+                    )
+                    .child(
+                      v_flex()
+                        .id(`pwr-mpris-pick-${idx}`)
+                        .flex_1()
+                        .min_w_0()
+                        .cursor_pointer()
+                        .on_click(togglePlayer)
+                        .child(
+                          div()
+                            .text_sm()
+                            .font_medium()
+                            .truncate()
+                            .child(p.short_name)
+                        )
+                        .child(
+                          div()
+                            .text_xs()
+                            .truncate()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                              p.track ? `${p.status} · ${p.track}` : p.status
+                            )
+                        )
+                    )
+                    .when(isAllowed && !isFollowed, (el) =>
+                      el.child(
+                        div()
+                          .flex_none()
+                          .px_1p5()
+                          .py_0p5()
+                          .rounded_md()
+                          .bg(theme.muted)
+                          .text_xs()
+                          .text_color(theme.muted_foreground)
+                          .child('Allowed')
+                      )
+                    )
+                    .when(isFollowed, (el) =>
+                      el.child(
+                        div()
+                          .flex_none()
+                          .px_1p5()
+                          .py_0p5()
+                          .rounded_md()
+                          .bg(tintedBg(ONLINE_DOT, 0.16))
+                          .text_xs()
+                          .font_medium()
+                          .text_color(ONLINE_DOT)
+                          .child(
+                            h_flex()
+                              .items_center()
+                              .gap_1()
+                              .child(dot(ONLINE_DOT))
+                              .child('Following')
+                          )
+                      )
+                    );
+                }
+
+                const selected = matchesMprisName(
+                  snap.mpris_player,
+                  p.short_name
+                );
                 return h_flex()
                   .id(`pwr-mpris-${idx}`)
                   .items_center()
                   .gap_2()
                   .cursor_pointer()
                   .on_click((_e, cx) => {
-                    const base = p.short_name.split('.')[0] || p.short_name;
                     this.run(
                       'setTarget',
                       { mprisPlayer: base, pipewireTarget: base },

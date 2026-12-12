@@ -3,6 +3,7 @@ import type {
   AudioLevels,
   RecordedEntry,
   RecorderSnapshot,
+  ServiceMode,
   StreamsInfo
 } from './protocol.ts';
 
@@ -15,6 +16,8 @@ function isSnapshot(value: Value): value is RecorderSnapshot {
     isObject(value) &&
     typeof value.daemon === 'string' &&
     typeof value.recording_enabled === 'boolean' &&
+    typeof value.auto_follow_enabled === 'boolean' &&
+    Array.isArray(value.auto_follow_allowlist) &&
     isObject(value.virtual_sink) &&
     Array.isArray(value.capabilities) &&
     Array.isArray(value.manual_targets) &&
@@ -93,4 +96,10 @@ export function audioLevels(): AudioLevels | null {
 export function splitting(): string | null {
   const value = getState('splitting');
   return typeof value === 'string' ? value : null;
+}
+
+/** State `serviceMode`, `'attached'` when using a shared background daemon, `'embedded'` otherwise. */
+export function serviceMode(): ServiceMode | null {
+  const value = getState('serviceMode');
+  return value === 'attached' || value === 'embedded' ? value : null;
 }
