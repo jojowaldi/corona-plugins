@@ -47,6 +47,7 @@ import {
   MULTI_STREAM_LAYOUTS,
   type NodeState,
   type RecorderSnapshot,
+  type ServiceMode,
   type TrackState,
   activeSourceLabel,
   bitExactBadge,
@@ -120,12 +121,14 @@ export default class Panel extends View {
   declare private dragging: boolean;
   declare private meter: Entity;
   declare private meterWanted: boolean;
+  declare private syncedSettingsMode: ServiceMode | null;
 
   public init(_props: Props | undefined, cx: Context): void {
     this.tab = 0;
     this.page = 'main';
     this.busy = new Set();
     this.dragging = false;
+    this.syncedSettingsMode = null;
     // `Context.new` is typed as a construct signature in corona.d.ts; at runtime it is the `cx.new(Class)` method
     // oxlint-disable-next-line typescript/no-unsafe-type-assertion
     this.meter = (cx as unknown as { new: (Class: ViewClass) => Entity }).new(
@@ -371,10 +374,12 @@ export default class Panel extends View {
     return get(key);
   }
 
-  private openSettings(cx: Context): void {
-    const snap = snapshot();
-    const attached = serviceMode() === 'attached';
-    // Settings may have changed in the settings app or external daemon since the inputs were filled
+  private syncSettingsInputs(
+    snap: RecorderSnapshot | null,
+    mode: ServiceMode | null
+  ): void {
+    const attached = mode === 'attached';
+    this.syncedSettingsMode = mode;
     this.playerInput.set_value(
       String(this.settingValue('mprisPlayer', snap, attached))
     );
@@ -397,6 +402,13 @@ export default class Panel extends View {
     this.spoolDirInput.set_value(
       String(this.settingValue('spoolDir', snap, attached))
     );
+  }
+
+  private openSettings(cx: Context): void {
+    const snap = snapshot();
+    const mode = serviceMode();
+    // Settings may have changed in the settings app or external daemon since the inputs were filled
+    this.syncSettingsInputs(snap, snap?.daemon === 'running' ? mode : null);
     this.page = 'settings';
     cx.notify();
   }
@@ -454,7 +466,11 @@ export default class Panel extends View {
 
   private settingsPage(snap: RecorderSnapshot | null, theme: Theme): Element[] {
     const running = snap?.daemon === 'running';
-    const attached = serviceMode() === 'attached';
+    const mode = serviceMode();
+    const attached = mode === 'attached';
+    if (running && mode !== null && mode !== this.syncedSettingsMode) {
+      this.syncSettingsInputs(snap, mode);
+    }
     const outputDir = running ? snap.output_dir : get('outputDir');
     const format =
       attached && running ? snap.output_format : get('outputFormat');

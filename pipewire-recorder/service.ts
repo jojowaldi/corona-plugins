@@ -683,11 +683,14 @@ function globalArgs(): string[] {
   return args;
 }
 
-function buildArgs(): string[] {
+function buildArgs(noSocket = false): string[] {
   const args = globalArgs();
   args.push('run', '--ipc');
   if (!get('autoStart')) {
     args.push('--paused');
+  }
+  if (noSocket) {
+    args.push('--no-socket');
   }
   return args;
 }
@@ -1107,7 +1110,8 @@ async function runSupervisor(cx: Context): Promise<void> {
     try {
       let attachedSucceeded = false;
 
-      if (get('attachToService')) {
+      const attachWanted = get('attachToService');
+      if (attachWanted) {
         try {
           const { detail: attachDetail, receivedSnapshot } =
             await runChildProcess(['ctl', 'attach'], true, () => {
@@ -1132,15 +1136,28 @@ async function runSupervisor(cx: Context): Promise<void> {
       if (!attachedSucceeded) {
         bitrateSynced = false;
         levelMeterOn = false;
-        const { detail: embeddedDetail } = await runChildProcess(
-          buildArgs(),
+        const disableSocket = !attachWanted;
+        let embedded = await runChildProcess(
+          buildArgs(disableSocket),
           false,
           () => {
             setState('serviceMode', 'embedded');
             backoffMs = 2000;
           }
         );
-        detail = embeddedDetail;
+        // Older binaries predate `--no-socket`; retry without it if rejected before startup
+        if (
+          disableSocket &&
+          !restartRequested &&
+          !embedded.receivedSnapshot &&
+          embedded.detail.includes('--no-socket')
+        ) {
+          embedded = await runChildProcess(buildArgs(false), false, () => {
+            setState('serviceMode', 'embedded');
+            backoffMs = 2000;
+          });
+        }
+        ({ detail } = embedded);
       }
 
       if (restartRequested) {
