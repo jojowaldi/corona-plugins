@@ -17,10 +17,10 @@ import {
   type AudioLevels,
   type ManualRecordingOptions,
   type MultiStreamLayout,
+  type OutputFormat,
   type RecorderSnapshot,
   applyEvent,
   buildAutoFollowCommand,
-  buildGetSnapshotCommand,
   buildLevelMeterCommand,
   buildManualCommand,
   createTargetSync,
@@ -448,7 +448,7 @@ const methods: Record<string, (args: Args) => Promise<string | null>> = {
       throw new Error(`setting ${key} expects a ${typeof get(key)}`);
     }
     if (attachedToService && !LOCAL_ONLY_SETTINGS.has(key)) {
-      await applyAttachedSetting(key, value);
+      await sendSetting(key, value);
       return null;
     }
     if (get(key) === value) {
@@ -785,11 +785,19 @@ const scheduleEnrichmentProvidersSync = coalesce(
   }
 );
 
-/** Sends a single setting change to an attached daemon, filling sibling fields from `current` instead of local plugin settings. */
-async function applyAttachedSetting(
-  key: keyof Settings,
-  value: Value
-): Promise<void> {
+function isOutputFormat(value: string): value is OutputFormat {
+  return (
+    value === 'flac' ||
+    value === 'wav' ||
+    value === 'mp3' ||
+    value === 'opus' ||
+    value === 'ogg' ||
+    value === 'm4a'
+  );
+}
+
+/** Sends a setting change to the daemon; in attached mode, updates `current` first so rapid sibling edits don't overwrite each other. */
+async function sendSetting(key: keyof Settings, value: Value): Promise<void> {
   switch (key) {
     case 'enrichment': {
       await sendCommand({ cmd: 'set_enrichment', enabled: value === true });
@@ -798,25 +806,45 @@ async function applyAttachedSetting(
     case 'enrichMusicbrainz':
     case 'enrichLyrics':
     case 'enrichFallback': {
-      await sendCommand({
-        cmd: 'set_enrichment_providers',
+      if (!attachedToService) {
+        scheduleEnrichmentProvidersSync();
+        break;
+      }
+      const next = {
         deezer_itunes:
           key === 'enrichFallback' ? value === true : current.deezer_itunes,
         lrclib: key === 'enrichLyrics' ? value === true : current.lrclib,
         musicbrainz:
           key === 'enrichMusicbrainz' ? value === true : current.musicbrainz
-      });
+      };
+      publish({ ...current, ...next });
+      await sendCommand({ cmd: 'set_enrichment_providers', ...next });
       break;
     }
     case 'outputFormat':
     case 'bitrateKbps': {
+      if (!attachedToService) {
+        scheduleOutputFormatSync();
+        break;
+      }
+      const rawFormat = String(value);
+      const nextFormat =
+        key === 'outputFormat' && isOutputFormat(rawFormat)
+          ? rawFormat
+          : current.output_format;
+      const nextBitrate =
+        key === 'bitrateKbps'
+          ? Math.round(Number(value))
+          : current.bitrate_kbps;
+      publish({
+        ...current,
+        bitrate_kbps: nextBitrate,
+        output_format: nextFormat
+      });
       await sendCommand({
-        bitrate_kbps:
-          key === 'bitrateKbps'
-            ? Math.round(Number(value))
-            : current.bitrate_kbps,
+        bitrate_kbps: nextBitrate,
         cmd: 'set_output_format',
-        format: key === 'outputFormat' ? String(value) : current.output_format
+        format: nextFormat
       });
       break;
     }
@@ -836,15 +864,20 @@ async function applyAttachedSetting(
     }
     case 'mprisPlayer':
     case 'pipewireTarget': {
-      await sendCommand({
-        cmd: 'set_target',
+      if (!attachedToService) {
+        targetSync.onSettingChange(key, String(value));
+        break;
+      }
+      const next = {
         mpris_player:
           key === 'mprisPlayer' ? String(value).trim() : current.mpris_player,
         pipewire_target:
           key === 'pipewireTarget'
             ? String(value).trim()
             : current.pipewire_target
-      });
+      };
+      publish({ ...current, ...next });
+      await sendCommand({ cmd: 'set_target', ...next });
       break;
     }
     case 'outputDir': {
@@ -862,6 +895,7 @@ async function applyAttachedSetting(
       break;
     }
     case 'preRollMs': {
+      // Only daemons reporting `pre_roll_ms` know `set_pre_roll`; older ones would answer with an error event
       if (typeof current.pre_roll_ms === 'number') {
         await sendCommand({
           cmd: 'set_pre_roll',
@@ -872,17 +906,28 @@ async function applyAttachedSetting(
     }
     case 'spoolDir':
     case 'spoolThresholdMib': {
+      if (!attachedToService) {
+        scheduleSpoolSync();
+        break;
+      }
       if (hasCapability(current, 'disk_spool')) {
+        const nextDir =
+          key === 'spoolDir'
+            ? String(value).trim() || null
+            : (current.spool_dir ?? null);
+        const nextThreshold =
+          key === 'spoolThresholdMib'
+            ? Math.max(0, Math.round(Number(value)))
+            : (current.spool_threshold_mib ?? spoolThresholdMib());
+        publish({
+          ...current,
+          spool_dir: nextDir,
+          spool_threshold_mib: nextThreshold
+        });
         await sendCommand({
           cmd: 'set_spool',
-          spool_dir:
-            key === 'spoolDir'
-              ? String(value).trim() || null
-              : (current.spool_dir ?? null),
-          threshold_mib:
-            key === 'spoolThresholdMib'
-              ? Math.max(0, Math.round(Number(value)))
-              : (current.spool_threshold_mib ?? spoolThresholdMib())
+          spool_dir: nextDir,
+          threshold_mib: nextThreshold
         });
       }
       break;
@@ -906,84 +951,13 @@ async function applySettingChange(key: string, value: Value): Promise<void> {
       triggerRestart();
       return;
     }
-    if (attachedToService) {
-      if (isSettingKey(key) && !LOCAL_ONLY_SETTINGS.has(key)) {
-        await applyAttachedSetting(key, value);
-      }
+    if (!isSettingKey(key)) {
       return;
     }
-    switch (key) {
-      case 'enrichment': {
-        await sendCommand({ cmd: 'set_enrichment', enabled: value === true });
-        break;
-      }
-      case 'enrichMusicbrainz':
-      case 'enrichLyrics':
-      case 'enrichFallback': {
-        scheduleEnrichmentProvidersSync();
-        break;
-      }
-      case 'outputFormat':
-      case 'bitrateKbps': {
-        scheduleOutputFormatSync();
-        break;
-      }
-      case 'virtualSink': {
-        await sendCommand({
-          cmd: 'set_virtual_sink',
-          enabled: value === true
-        });
-        break;
-      }
-      case 'enforceUnityVolume': {
-        await sendCommand({
-          cmd: 'set_enforce_unity_volume',
-          enabled: value === true
-        });
-        break;
-      }
-      case 'mprisPlayer':
-      case 'pipewireTarget': {
-        targetSync.onSettingChange(key, String(value));
-        break;
-      }
-      case 'outputDir': {
-        const dir = String(value).trim();
-        if (dir) {
-          await sendCommand({ cmd: 'set_output_dir', output_dir: dir });
-        }
-        break;
-      }
-      case 'trackEndGraceMs': {
-        await sendCommand({
-          cmd: 'set_track_end_grace',
-          track_end_grace_ms: Math.max(0, Math.round(Number(value)))
-        });
-        break;
-      }
-      case 'preRollMs': {
-        // Only daemons reporting `pre_roll_ms` know `set_pre_roll`; older ones would answer with an error event
-        if (typeof current.pre_roll_ms === 'number') {
-          await sendCommand({ cmd: 'set_pre_roll', pre_roll_ms: preRollMs() });
-        }
-        break;
-      }
-      case 'spoolDir':
-      case 'spoolThresholdMib': {
-        scheduleSpoolSync();
-        break;
-      }
-      case 'language': {
-        await sendCommand({
-          cmd: 'set_language',
-          language: value === 'auto' ? null : String(value)
-        });
-        break;
-      }
-      default: {
-        break;
-      }
+    if (attachedToService && LOCAL_ONLY_SETTINGS.has(key)) {
+      return;
     }
+    await sendSetting(key, value);
   } catch (error) {
     console.warn(
       `pipewire-recorder: applying setting ${key}: ${message(error)}`
@@ -1042,7 +1016,7 @@ async function runChildProcess(
         } else if (isAttach && !requestedSnapshot) {
           requestedSnapshot = true;
           void proc
-            .write(`${JSON.stringify(buildGetSnapshotCommand())}\n`)
+            .write(`${JSON.stringify({ cmd: 'get_snapshot' })}\n`)
             .catch(() => {});
         }
       }

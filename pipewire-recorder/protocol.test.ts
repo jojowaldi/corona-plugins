@@ -7,7 +7,6 @@ import {
   applyEvent,
   bitExactBadge,
   buildAutoFollowCommand,
-  buildGetSnapshotCommand,
   buildLevelMeterCommand,
   buildManualCommand,
   createTargetSync,
@@ -1473,9 +1472,6 @@ function createFakeTimers(): {
   );
 
   // Command helpers
-  checkJson('get_snapshot command', buildGetSnapshotCommand(), {
-    cmd: 'get_snapshot'
-  });
   checkJson(
     'auto_follow command without allowlist',
     buildAutoFollowCommand(true),

@@ -5,15 +5,6 @@ export type TrackStatus = 'recording' | 'paused' | 'skipped' | 'invalidated';
 export type DaemonStatus = 'starting' | 'running' | 'stopped' | 'error';
 export type ServiceMode = 'attached' | 'embedded';
 export type OutputFormat = 'flac' | 'wav' | 'mp3' | 'opus' | 'ogg' | 'm4a';
-export type RecorderCapability =
-  | 'auto_follow'
-  | 'bit_exact'
-  | 'disk_spool'
-  | 'level_meter'
-  | 'multi_stream'
-  | 'silence_detection'
-  | 'split_recording'
-  | 'unix_socket';
 
 export type BitExactStatus =
   | 'verified'
@@ -985,11 +976,6 @@ export function buildLevelMeterCommand(
   return intervalMs === undefined
     ? { cmd: 'set_level_meter', enabled }
     : { cmd: 'set_level_meter', enabled, interval_ms: Math.round(intervalMs) };
-}
-
-/** `get_snapshot` IPC command to request a fresh state snapshot from the daemon. */
-export function buildGetSnapshotCommand(): Record<string, string> {
-  return { cmd: 'get_snapshot' };
 }
 
 const MPRIS_BUS_PREFIX = 'org.mpris.mediaplayer2.';
