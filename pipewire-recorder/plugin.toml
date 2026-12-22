@@ -28,6 +28,13 @@ type = "toggle"
 default = true
 
 [[settings]]
+key = "attachToService"
+label = "Attach to background service"
+description = "Connect to a running pipewire-recorder daemon over its Unix socket when available; otherwise start an embedded daemon."
+type = "toggle"
+default = true
+
+[[settings]]
 key = "outputDir"
 label = "Output folder"
 description = "Directory where recorded tracks are saved."
