@@ -2,7 +2,7 @@
 id = "pipewire-recorder"
 name = "PipeWire Recorder"
 api = 2
-version = "0.2.0"
+version = "0.3.0"
 description = "Automatic PipeWire audio stream recorder (FLAC, MP3, Opus, …) with MPRIS metadata, cover art, enrichment, and virtual capture sink"
 
 # spawns `pipewire-recorder run --ipc` while enabled; stops cleanly when disabled

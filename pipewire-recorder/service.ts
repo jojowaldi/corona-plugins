@@ -1091,6 +1091,7 @@ async function runSupervisor(cx: Context): Promise<void> {
             await runChildProcess(['ctl', 'attach'], true, () => {
               attachedToService = true;
               setState('serviceMode', 'attached');
+              setState('msg', null);
               backoffMs = 2000;
             });
           attachedSucceeded = receivedSnapshot;
@@ -1116,6 +1117,7 @@ async function runSupervisor(cx: Context): Promise<void> {
           false,
           () => {
             setState('serviceMode', 'embedded');
+            setState('msg', null);
             backoffMs = 2000;
           }
         );
@@ -1128,6 +1130,7 @@ async function runSupervisor(cx: Context): Promise<void> {
         ) {
           embedded = await runChildProcess(buildArgs(false), false, () => {
             setState('serviceMode', 'embedded');
+            setState('msg', null);
             backoffMs = 2000;
           });
         }

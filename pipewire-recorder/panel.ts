@@ -206,10 +206,12 @@ export default class Panel extends View {
       }
     });
 
-    void cx.spawn(async () => {
-      await call('getRecent', { limit: 25 }).catch((): null => null);
-      await call('refreshStreams').catch((): null => null);
-    });
+    if (snapshot()?.daemon === 'running') {
+      void cx.spawn(async () => {
+        await call('getRecent', { limit: 25 }).catch((): null => null);
+        await call('refreshStreams').catch((): null => null);
+      });
+    }
   }
 
   public render(cx: Context): Element {
@@ -253,10 +255,12 @@ export default class Panel extends View {
         .selected_index(this.tab)
         .on_change((index, cx) => {
           this.tab = index;
-          if (index === 1) {
-            this.run('getRecent', { limit: 25 }, cx);
-          } else if (index === 2) {
-            this.run('refreshStreams', null, cx);
+          if (snapshot()?.daemon === 'running') {
+            if (index === 1) {
+              this.run('getRecent', { limit: 25 }, cx);
+            } else if (index === 2) {
+              this.run('refreshStreams', null, cx);
+            }
           }
           cx.notify();
         })
