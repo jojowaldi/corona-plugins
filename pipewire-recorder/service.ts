@@ -1301,6 +1301,9 @@ function handleEvent(event: ReturnType<typeof parseEvent>): void {
       resetPendingAutoFollow();
       setPendingSplit(null);
       setState('msg', `✗ ${event.message}`);
+      if (attachedToService) {
+        void sendCommand({ cmd: 'get_snapshot' }).catch(() => {});
+      }
       break;
     }
     default: {
